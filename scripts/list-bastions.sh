@@ -17,15 +17,17 @@
 #==============================================================================
 # Script: list-bastions.sh
 # Description: List bastion (standalone) VMs on PowerVC/OpenStack.
-#              Any server whose name does not match the cluster-node pattern
-#              (p-<hash>-<cluster>-(master|worker|bootstrap)[N]) is treated as
-#              a bastion / standalone VM.
+#              A server is treated as a bastion when its name starts with "p-"
+#              and does not contain cluster-controller, bootstrap, master, or
+#              worker.
 #
-# Usage: ./list-bastions.sh [--cloud <cloud>] [--bastionRSA <path>]
+# Usage: ./list-bastions.sh [--cloud <cloud>] [--bastionRSA <path>] [--not-ready]
 #
 # Options:
 #   --cloud       <cloud>  OpenStack cloud name (skip interactive prompt)
 #   --bastionRSA  <path>   Path to SSH private key for bastion access (optional)
+#   --not-ready            List only the bastions that fail the SSH probe
+#                          (requires --bastionRSA or BASTION_RSA)
 #   -h, --help             Show this help and exit
 #
 # Environment Variables:
@@ -48,6 +50,9 @@ set -euo pipefail
 #==============================================================================
 SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly SCRIPT_NAME
+
+# When true, list the bastions that fail the SSH probe instead of those that pass.
+NOT_READY=false
 
 # ANSI color codes
 readonly COLOR_RED='\033[0;31m'
@@ -128,10 +133,11 @@ function collect_bastion_rsa() {
 # Print usage information to stderr and exit 0.
 #------------------------------------------------------------------------------
 function usage() {
-	echo "Usage: ${SCRIPT_NAME} [--cloud <cloud>] [--bastionRSA <path>]" >&2
+	echo "Usage: ${SCRIPT_NAME} [--cloud <cloud>] [--bastionRSA <path>] [--not-ready]" >&2
 	echo ""                                                               >&2
 	echo "  --cloud       <cloud>  OpenStack cloud name (skips interactive prompt)" >&2
 	echo "  --bastionRSA  <path>   Path to SSH private key for bastion access"      >&2
+	echo "  --not-ready            List only bastions that fail the SSH probe (needs a key)" >&2
 	echo "  -h, --help             Show this help and exit"                         >&2
 	exit 0
 }
@@ -212,7 +218,7 @@ function fetch_server_list() {
 #         bastion_alive_users, _col_name, _col_ip, _col_status, _col_image
 #------------------------------------------------------------------------------
 function collect_bastions() {
-	# Any server whose name does NOT match the cluster-node pattern is a bastion.
+	# A bastion name starts with "p-" and is not a cluster node or controller.
 	bastion_names=()
 	bastion_ips=()
 	bastion_statuses=()
@@ -239,10 +245,13 @@ function collect_bastions() {
 			ip="${BASH_REMATCH[1]}"
 		fi
 
-		# Skip cluster nodes — they follow p-<hash>-<cluster>-(master|worker|bootstrap)[N]
-		if [[ "${name}" =~ ^p-[a-f0-9-]+-[a-z0-9]+-(master|worker|bootstrap) ]]; then
-			continue
-		fi
+		# Skip cluster nodes and controllers.
+		case "${name}" in
+			*cluster-controller*|*bootstrap*|*master*|*worker*) continue ;;
+		esac
+
+		# Bastion names start with "p-".
+		[[ "${name}" == p-* ]] || continue
 
 		bastion_names+=("${name}")
 		bastion_ips+=("${ip}")
@@ -266,6 +275,8 @@ function collect_bastions() {
 #------------------------------------------------------------------------------
 # Probe each collected bastion via SSH and remove any that do not respond.
 # The username that succeeded is stored in bastion_alive_users at the same index.
+# With NOT_READY=true the selection is inverted: only the bastions that do not
+# respond (or have no IP) are kept, and bastion_alive_users stays empty.
 # No-op if BASTION_RSA is not set.
 # Reads/Writes: bastion_names, bastion_ips, bastion_statuses, bastion_images,
 #               bastion_alive_users, _col_name, _col_ip, _col_status, _col_image
@@ -289,27 +300,36 @@ function filter_alive_bastions() {
 	local i
 	for i in "${!bastion_names[@]}"; do
 		local ip="${bastion_ips[$i]}"
+		local matched_user=""
+		local alive=false
+
 		if [[ -z "${ip}" ]]; then
-			log_warning "Skipping ${bastion_names[$i]}: no IP address"
+			log_warning "${bastion_names[$i]}: no IP address"
+		elif bastionIsAlive "${ip}" matched_user; then
+			alive=true
+			log_success "${bastion_names[$i]} (${ip}) is reachable as ${matched_user}"
+		else
+			log_warning "${bastion_names[$i]} (${ip}) did not respond"
+		fi
+
+		# Normal mode keeps the reachable bastions; --not-ready keeps the rest.
+		if [[ "${alive}" == "${NOT_READY}" ]]; then
 			continue
 		fi
 
-		local matched_user=""
-		if bastionIsAlive "${ip}" matched_user; then
-			log_success "${bastion_names[$i]} (${ip}) is reachable as ${matched_user}"
-			alive_names+=("${bastion_names[$i]}")
-			alive_ips+=("${ip}")
-			alive_statuses+=("${bastion_statuses[$i]}")
-			alive_images+=("${bastion_images[$i]}")
-			alive_users+=("${matched_user}")
+		alive_names+=("${bastion_names[$i]}")
+		alive_ips+=("${ip}")
+		alive_statuses+=("${bastion_statuses[$i]}")
+		alive_images+=("${bastion_images[$i]}")
 
-			[[ ${#bastion_names[$i]}    -gt ${_col_name}   ]] && _col_name=${#bastion_names[$i]}
-			[[ ${#ip}                   -gt ${_col_ip}     ]] && _col_ip=${#ip}
-			[[ ${#bastion_statuses[$i]} -gt ${_col_status} ]] && _col_status=${#bastion_statuses[$i]}
-			[[ ${#bastion_images[$i]}   -gt ${_col_image}  ]] && _col_image=${#bastion_images[$i]}
-			[[ ${#matched_user}         -gt ${_col_user}   ]] && _col_user=${#matched_user}
-		else
-			log_warning "${bastion_names[$i]} (${ip}) did not respond — excluded"
+		[[ ${#bastion_names[$i]}    -gt ${_col_name}   ]] && _col_name=${#bastion_names[$i]}
+		[[ ${#ip}                   -gt ${_col_ip}     ]] && _col_ip=${#ip}
+		[[ ${#bastion_statuses[$i]} -gt ${_col_status} ]] && _col_status=${#bastion_statuses[$i]}
+		[[ ${#bastion_images[$i]}   -gt ${_col_image}  ]] && _col_image=${#bastion_images[$i]}
+
+		if [[ "${NOT_READY}" == "false" ]]; then
+			alive_users+=("${matched_user}")
+			[[ ${#matched_user} -gt ${_col_user} ]] && _col_user=${#matched_user}
 		fi
 	done
 
@@ -320,11 +340,19 @@ function filter_alive_bastions() {
 	bastion_alive_users=("${alive_users[@]+"${alive_users[@]}"}")
 
 	if [[ ${#bastion_names[@]} -eq 0 ]]; then
-		log_warning "No reachable bastion VMs found."
+		if [[ "${NOT_READY}" == "true" ]]; then
+			log_success "All bastion VMs are ready."
+		else
+			log_warning "No reachable bastion VMs found."
+		fi
 		exit 0
 	fi
 
-	log_success "${#bastion_names[@]} reachable bastion VM(s) after liveness check"
+	if [[ "${NOT_READY}" == "true" ]]; then
+		log_warning "${#bastion_names[@]} bastion VM(s) not ready"
+	else
+		log_success "${#bastion_names[@]} reachable bastion VM(s) after liveness check"
+	fi
 }
 
 #------------------------------------------------------------------------------
@@ -398,6 +426,8 @@ function parse_arguments() {
 			--bastionRSA)
 				[[ $# -lt 2 ]] && { echo "Error: $1 requires an argument." >&2; exit 1; }
 				BASTION_RSA="$2"; shift 2 ;;
+			--not-ready)
+				NOT_READY=true; shift ;;
 			-h|--help)
 				usage ;;
 			*)
@@ -426,6 +456,10 @@ fi
 
 collect_cloud_name
 collect_bastion_rsa
+
+if [[ "${NOT_READY}" == "true" ]] && [[ -z "${BASTION_RSA:-}" ]]; then
+	die "--not-ready requires --bastionRSA (or BASTION_RSA) to probe the bastions"
+fi
 
 #==============================================================================
 # Fetch Server List
