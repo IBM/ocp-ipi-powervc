@@ -60,6 +60,21 @@
 #   SSHKEY_NAME         - OpenStack keypair name for bastion
 #   PROJECT             - Optional prefix prepended to the RHCOS image name
 #   BASTION_RSA         - Path to SSH private key for bastion (failure diagnostics)
+#   USE_ROUTER_SPREAD_GUARD - Optional, "true" or "false" (default: false)
+#                         The ingress router deployment only has a zone-spread
+#                         preference (ScheduleAnyway).  When every worker is in
+#                         the same zone the scheduler can keep choosing one
+#                         worker; the kubelet rejects each extra router for
+#                         unavailable host ports (NodePorts), the Deployment
+#                         creates replacements forever, and the install stalls
+#                         with the ingress operator not stable.  When "true",
+#                         a background guard watches openshift-ingress while
+#                         "create cluster" runs.  If router pods have Failed, a
+#                         router is Running on one worker and another Ready
+#                         worker has none, it cordons the worker(s) running a
+#                         router, deletes the Failed router pods, waits for a
+#                         router to start elsewhere, then uncordons.  Requires
+#                         oc.
 #
 # Required Files:
 #   ~/.config/openstack/clouds.yaml - OpenStack authentication configuration
@@ -71,6 +86,7 @@
 #   - openshift-install: OpenShift installer binary
 #   - openstack: OpenStack CLI client
 #   - jq: JSON processor
+#   - oc: OpenShift client (only when USE_ROUTER_SPREAD_GUARD=true)
 #   - getent: DNS resolution utility
 #   - podman: Pull secret validation
 #   - ssh-keygen: SSH public key validation
@@ -162,6 +178,18 @@ readonly USE_SRIOV=false
 
 # Optional: Enable multipath on master nodes
 readonly USE_MULTIPATH=false
+
+# Optional: Keep the ingress routers on different workers during install.
+# Taken from the environment; "true" or "false" (validated in
+# check_required_programs).
+USE_ROUTER_SPREAD_GUARD="${USE_ROUTER_SPREAD_GUARD:-false}"
+readonly USE_ROUTER_SPREAD_GUARD
+
+# Seconds between router spread guard checks
+readonly ROUTER_GUARD_INTERVAL=15
+
+# PID of the background router spread guard (empty when not running)
+GUARD_PID=""
 
 # Security: Prevent symlink attacks on temporary file
 if [[ -L "${TEMP_BASTION_IP}" ]]; then
@@ -465,6 +493,9 @@ function cleanup_metadata() {
 function cleanup_on_exit() {
 	local exit_code=$?
 
+	# Stop the router spread guard (it uncordons any node it cordoned)
+	stop_router_spread_guard
+
 	# Always clean up temporary files
 	[[ -f "${TEMP_BASTION_IP}" ]] && /bin/rm -f "${TEMP_BASTION_IP}"
 
@@ -517,6 +548,17 @@ function initialize_powervc_tool() {
 function check_required_programs() {
 	local -a required_programs=("${POWERVC_TOOL}" "openshift-install" "openstack" "jq" "getent" "podman" "ssh-keygen" )
 	local missing_programs=()
+
+	case "${USE_ROUTER_SPREAD_GUARD}" in
+		true)
+			required_programs+=("oc")
+			;;
+		false)
+			;;
+		*)
+			die "USE_ROUTER_SPREAD_GUARD must be \"true\" or \"false\", got: ${USE_ROUTER_SPREAD_GUARD}"
+			;;
+	esac
 
 	log_info "Checking required programs..."
 
@@ -1405,6 +1447,146 @@ function configure_sriov() {
 }
 
 ################################################################################
+# router_guard_oc: Run oc against the new cluster with a request timeout
+# Arguments:
+#   $@ - oc arguments
+################################################################################
+function router_guard_oc() {
+	oc --kubeconfig="${CLUSTER_DIR}/auth/kubeconfig" --request-timeout=20s "$@"
+}
+
+################################################################################
+# router_guard_uncordon_all: Uncordon every node the guard cordoned
+# Uses: ROUTER_GUARD_CORDONED (array, local to the guard process)
+################################################################################
+function router_guard_uncordon_all() {
+	local node
+	for node in "${ROUTER_GUARD_CORDONED[@]}"; do
+		log_info "[router-guard] Uncordoning ${node}"
+		router_guard_oc adm uncordon "${node}" >/dev/null ||
+			log_warning "[router-guard] Failed to uncordon ${node}"
+	done
+	ROUTER_GUARD_CORDONED=()
+}
+
+################################################################################
+# router_guard_run: Keep the ingress routers on different workers
+# The router deployment only has a zone-spread preference.  With every node in
+# one zone the scheduler can keep choosing the same worker, and the kubelet
+# rejects each extra router for unavailable host ports.  The Deployment then
+# creates replacements forever and the ingress operator never becomes stable.
+# Every ROUTER_GUARD_INTERVAL seconds, if some router pods have Failed, a router
+# is Running on a worker, and another Ready worker has none, this:
+#   1. Cordons the worker(s) that already run a router
+#   2. Deletes the Failed router pods
+#   3. Waits for a router to start on another worker
+#   4. Uncordons
+# Returns once as many workers run a router as the deployment has replicas.
+# Runs as a background process; uncordons on SIGTERM/SIGINT.
+################################################################################
+function router_guard_run() {
+	set +e
+	ROUTER_GUARD_CORDONED=()
+	trap 'router_guard_uncordon_all; exit 0' TERM INT
+
+	local ns="openshift-ingress"
+	local selector="ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default"
+	local pods replicas running failed n_running candidates node
+
+	while true; do
+		sleep "${ROUTER_GUARD_INTERVAL}" &
+		wait $!
+
+		pods=$(router_guard_oc -n "${ns}" get pods -l "${selector}" -o json 2>/dev/null) || continue
+		replicas=$(router_guard_oc -n "${ns}" get deployment router-default -o jsonpath='{.spec.replicas}' 2>/dev/null) || continue
+		[[ "${replicas}" =~ ^[0-9]+$ ]] || continue
+
+		running=$(jq -c '[.items[] | select(.status.phase == "Running") | .spec.nodeName] | unique' <<<"${pods}")
+		n_running=$(jq 'length' <<<"${running}")
+		failed=$(jq '[.items[] | select(.status.phase == "Failed")] | length' <<<"${pods}")
+
+		if [[ "${replicas}" -gt 0 && "${n_running}" -ge "${replicas}" ]]; then
+			log_success "[router-guard] ${n_running} router(s) running on separate workers; done"
+			return 0
+		fi
+
+		# Nothing to fix unless routers were rejected and one is already running
+		if [[ "${failed}" -eq 0 || "${n_running}" -eq 0 ]]; then
+			continue
+		fi
+
+		# Ready, schedulable workers without a router
+		candidates=$(router_guard_oc get nodes -l node-role.kubernetes.io/worker -o json 2>/dev/null |
+			jq -r --argjson running "${running}" '
+				.items[]
+				| select(.spec.unschedulable != true)
+				| select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+				| .metadata.name
+				| select(. as $n | $running | index($n) | not)') || continue
+		if [[ -z "${candidates}" ]]; then
+			continue
+		fi
+
+		log_warning "[router-guard] ${failed} router pod(s) rejected; steering the next one to: $(tr '\n' ' ' <<<"${candidates}")"
+
+		for node in $(jq -r '.[]' <<<"${running}"); do
+			if router_guard_oc adm cordon "${node}" >/dev/null; then
+				ROUTER_GUARD_CORDONED+=("${node}")
+				log_info "[router-guard] Cordoned ${node}"
+			fi
+		done
+
+		router_guard_oc -n "${ns}" delete pods -l "${selector}" \
+			--field-selector=status.phase=Failed --wait=false >/dev/null
+
+		# Wait up to 2 minutes for a router to start on a different worker
+		for _ in $(seq 1 24); do
+			sleep 5 &
+			wait $!
+			pods=$(router_guard_oc -n "${ns}" get pods -l "${selector}" -o json 2>/dev/null) || continue
+			if jq -e --argjson before "${running}" '
+				[.items[]
+				 | select(.status.phase == "Running")
+				 | .spec.nodeName
+				 | select(. as $n | $before | index($n) | not)] | length > 0' <<<"${pods}" >/dev/null; then
+				break
+			fi
+		done
+
+		router_guard_uncordon_all
+	done
+}
+
+################################################################################
+# start_router_spread_guard: Start router_guard_run in the background
+# If USE_ROUTER_SPREAD_GUARD is "true".  Sets: GUARD_PID
+################################################################################
+function start_router_spread_guard() {
+	if [[ "${USE_ROUTER_SPREAD_GUARD}" != "true" ]]; then
+		return 0
+	fi
+
+	log_info "Starting the ingress router spread guard..."
+	router_guard_run &
+	GUARD_PID=$!
+}
+
+################################################################################
+# stop_router_spread_guard: Stop the background guard, if running
+# The guard uncordons any node it cordoned before exiting.
+# Safe to call multiple times.
+################################################################################
+function stop_router_spread_guard() {
+	if [[ -z "${GUARD_PID}" ]]; then
+		return 0
+	fi
+
+	kill "${GUARD_PID}" 2>/dev/null || true
+	wait "${GUARD_PID}" 2>/dev/null || true
+	GUARD_PID=""
+}
+
+################################################################################
 # run_openshift_install: Execute OpenShift installation workflow
 # Orchestrates the complete OpenShift installation process:
 #   1. Display installer version
@@ -1415,7 +1597,7 @@ function configure_sriov() {
 #   6. Verify controller health
 #   7. Configure SR-IOV networking (if enabled)
 #   8. Configure multipath on master and worker nodes (if enabled)
-#   9. Deploy cluster (30-45 minutes)
+#   9. Deploy cluster (30-45 minutes), with the router spread guard (if enabled)
 # Handles manifest and cluster creation failures explicitly
 # Creates: Multiple files in ${CLUSTER_DIR} including auth/kubeconfig
 ################################################################################
@@ -1469,13 +1651,18 @@ function run_openshift_install() {
 	# Optional: Enable multipath on master nodes
 	configure_multipath
 
+	# Optional: keep the ingress routers on different workers while installing
+	start_router_spread_guard
+
 	# Deploy the OpenShift cluster (this is the longest operation)
 	log_info "Creating OpenShift cluster (this may take 30-45 minutes)..."
 	if ! openshift-install create cluster --dir="${CLUSTER_DIR}" --log-level=debug; then
+		stop_router_spread_guard
 		log_error "Cluster creation failed"
 		handle_cluster_creation_failure
 		exit 1
 	fi
+	stop_router_spread_guard
 
 	log_success "Cluster created successfully!"
 }
