@@ -68,13 +68,17 @@
 #                         unavailable host ports (NodePorts), the Deployment
 #                         creates replacements forever, and the install stalls
 #                         with the ingress operator not stable.  When "true",
-#                         a background guard watches openshift-ingress while
-#                         "create cluster" runs.  If router pods have Failed, a
-#                         router is Running on one worker and another Ready
-#                         worker has none, it cordons the worker(s) running a
-#                         router, deletes the Failed router pods, waits for a
-#                         router to start elsewhere, then uncordons.  Requires
+#                         a background guard runs while "create cluster" runs.
+#                         Once at least two workers have registered it
+#                         overwrites the zone labels of the second worker with
+#                         ROUTER_GUARD_ZONE so the routers spread across
+#                         workers.  If router pods still Fail, it prints the
+#                         worker zone labels, the router pods and who last set
+#                         the zone label, and saves
+#                         ${CLUSTER_DIR}/nodes-managedfields.yaml.  Requires
 #                         oc.
+#   ROUTER_GUARD_ZONE   - Optional zone label value applied by the router
+#                         spread guard (default: s1022-1)
 #
 # Required Files:
 #   ~/.config/openstack/clouds.yaml - OpenStack authentication configuration
@@ -86,7 +90,8 @@
 #   - openshift-install: OpenShift installer binary
 #   - openstack: OpenStack CLI client
 #   - jq: JSON processor
-#   - oc: OpenShift client (only when USE_ROUTER_SPREAD_GUARD=true)
+#   - oc: OpenShift client (required when USE_ROUTER_SPREAD_GUARD=true;
+#     otherwise the post-install router verification is skipped without it)
 #   - getent: DNS resolution utility
 #   - podman: Pull secret validation
 #   - ssh-keygen: SSH public key validation
@@ -97,6 +102,9 @@
 #   ${CLUSTER_DIR}/metadata.json          - Cluster metadata
 #   ${CLUSTER_DIR}/auth/kubeconfig        - Cluster admin credentials
 #   ${CLUSTER_DIR}/auth/kubeadmin-password - Admin password
+#   ${CLUSTER_DIR}/nodes-managedfields.yaml - Nodes with managedFields (only
+#                                         when router pods failed with the
+#                                         router spread guard enabled)
 #   ${TEMP_BASTION_IP}                    - Temporary bastion IP storage
 #
 # Exit Codes:
@@ -136,8 +144,10 @@
 #   7. Generate install-config.yaml
 #   8. Create ignition configs and send metadata to the controller
 #   9. Create manifests
-#   10. Deploy OpenShift cluster (30-45 minutes)
-#   11. On failure, run diagnostic monitoring with watch-create
+#   10. Deploy OpenShift cluster (30-45 minutes), with the router spread guard
+#       relabeling a worker's zone when USE_ROUTER_SPREAD_GUARD=true
+#   11. Verify the ingress routers are healthy and on different workers
+#   12. On failure, run diagnostic monitoring with watch-create
 #
 # Error Handling:
 #   - Temporary file cleanup on exit
@@ -187,6 +197,19 @@ readonly USE_ROUTER_SPREAD_GUARD
 
 # Seconds between router spread guard checks
 readonly ROUTER_GUARD_INTERVAL=15
+
+# Zone label value the router spread guard applies to the second worker
+ROUTER_GUARD_ZONE="${ROUTER_GUARD_ZONE:-s1022-1}"
+readonly ROUTER_GUARD_ZONE
+
+# Ingress router pods and deployment watched by the router spread guard
+readonly ROUTER_GUARD_NAMESPACE="openshift-ingress"
+readonly ROUTER_GUARD_SELECTOR="ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default"
+readonly ROUTER_GUARD_DEPLOYMENT="router-default"
+
+# Post-install router verification: number of checks and seconds between them
+readonly ROUTER_VERIFY_ATTEMPTS=6
+readonly ROUTER_VERIFY_INTERVAL=10
 
 # PID of the background router spread guard (empty when not running)
 GUARD_PID=""
@@ -493,7 +516,7 @@ function cleanup_metadata() {
 function cleanup_on_exit() {
 	local exit_code=$?
 
-	# Stop the router spread guard (it uncordons any node it cordoned)
+	# Stop the router spread guard, if it is running
 	stop_router_spread_guard
 
 	# Always clean up temporary files
@@ -552,6 +575,10 @@ function check_required_programs() {
 	case "${USE_ROUTER_SPREAD_GUARD}" in
 		true)
 			required_programs+=("oc")
+			# Must be a valid Kubernetes label value
+			if [[ ! "${ROUTER_GUARD_ZONE}" =~ ^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$ ]]; then
+				die "ROUTER_GUARD_ZONE is not a valid label value: ${ROUTER_GUARD_ZONE}"
+			fi
 			;;
 		false)
 			;;
@@ -1456,17 +1483,44 @@ function router_guard_oc() {
 }
 
 ################################################################################
-# router_guard_uncordon_all: Uncordon every node the guard cordoned
-# Uses: ROUTER_GUARD_CORDONED (array, local to the guard process)
+# router_guard_set_zone: Overwrite the zone labels of a node
+# Arguments:
+#   $1 - node name
+# Uses: ROUTER_GUARD_ZONE
 ################################################################################
-function router_guard_uncordon_all() {
-	local node
-	for node in "${ROUTER_GUARD_CORDONED[@]}"; do
-		log_info "[router-guard] Uncordoning ${node}"
-		router_guard_oc adm uncordon "${node}" >/dev/null ||
-			log_warning "[router-guard] Failed to uncordon ${node}"
-	done
-	ROUTER_GUARD_CORDONED=()
+function router_guard_set_zone() {
+	router_guard_oc label node "$1" \
+		"topology.kubernetes.io/zone=${ROUTER_GUARD_ZONE}" \
+		"failure-domain.beta.kubernetes.io/zone=${ROUTER_GUARD_ZONE}" \
+		--overwrite
+}
+
+################################################################################
+# router_guard_diagnostics: Record zone labels and router placement
+# Only called when router pods have Failed or the post-install verification
+# finds a problem.  Prints the worker zone labels, the
+# router pods, who last set the zone label (and when), and saves the nodes with
+# their managedFields to ${CLUSTER_DIR}/nodes-managedfields.yaml.
+################################################################################
+function router_guard_diagnostics() {
+	log_warning "[router-guard] Router problem detected; recording worker zone labels and router placement"
+
+	echo "--- router-guard: worker zone labels ---"
+	router_guard_oc get nodes -l node-role.kubernetes.io/worker \
+		-L topology.kubernetes.io/zone -L failure-domain.beta.kubernetes.io/zone || true
+
+	echo "--- router-guard: router pods ---"
+	router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get pods -l "${ROUTER_GUARD_SELECTOR}" -o wide || true
+
+	echo "--- router-guard: last writer of the zone label (node manager operation time) ---"
+	router_guard_oc get nodes -l node-role.kubernetes.io/worker \
+		-o json --show-managed-fields 2>/dev/null |
+		jq -r '.items[] | .metadata.name as $n | .metadata.managedFields[]?
+			| select(.fieldsV1["f:metadata"]?["f:labels"]?["f:topology.kubernetes.io/zone"]? != null)
+			| "\($n) \(.manager) \(.operation) \(.time)"' || true
+
+	router_guard_oc get nodes -o yaml --show-managed-fields \
+		> "${CLUSTER_DIR}/nodes-managedfields.yaml" 2>/dev/null || true
 }
 
 ################################################################################
@@ -1475,85 +1529,119 @@ function router_guard_uncordon_all() {
 # one zone the scheduler can keep choosing the same worker, and the kubelet
 # rejects each extra router for unavailable host ports.  The Deployment then
 # creates replacements forever and the ingress operator never becomes stable.
-# Every ROUTER_GUARD_INTERVAL seconds, if some router pods have Failed, a router
-# is Running on a worker, and another Ready worker has none, this:
-#   1. Cordons the worker(s) that already run a router
-#   2. Deletes the Failed router pods
-#   3. Waits for a router to start on another worker
-#   4. Uncordons
-# Returns once as many workers run a router as the deployment has replicas.
-# Runs as a background process; uncordons on SIGTERM/SIGINT.
+# Every ROUTER_GUARD_INTERVAL seconds this:
+#   1. Until it succeeds: when at least two workers have registered, overwrites
+#      the zone labels of the second worker with ROUTER_GUARD_ZONE so the
+#      zone-spread preference puts the routers on different workers
+#   2. Once relabeled: if the relabeled worker is gone, starts again with the
+#      new second worker; if something changed its zone label, reapplies it;
+#      and records diagnostics (once) if router pods that failed after the
+#      relabel are found
+# Once as many workers run a router as the deployment has replicas, it logs
+# that once and only keeps checking the zone label (step 2, first two actions).
+# Repeated failures and label resets are only logged on the first occurrence
+# and then every 10th.
+# Runs as a background process until SIGTERM/SIGINT.
 ################################################################################
 function router_guard_run() {
 	set +e
-	ROUTER_GUARD_CORDONED=()
-	trap 'router_guard_uncordon_all; exit 0' TERM INT
+	local sleep_pid=""
+	trap 'kill "${sleep_pid}" 2>/dev/null; exit 0' TERM INT
 
-	local ns="openshift-ingress"
-	local selector="ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default"
-	local pods replicas running failed n_running candidates node
+	local target=""
+	local baseline="[]"
+	local diagnosed=false
+	local placed=false
+	local relabel_attempts=0
+	local reapply_count=0
+	local noisy workers candidate nodes current pods replicas n_running failed out
+	local -a worker_arr
 
 	while true; do
 		sleep "${ROUTER_GUARD_INTERVAL}" &
-		wait $!
+		sleep_pid=$!
+		wait "${sleep_pid}"
+		sleep_pid=""
 
-		pods=$(router_guard_oc -n "${ns}" get pods -l "${selector}" -o json 2>/dev/null) || continue
-		replicas=$(router_guard_oc -n "${ns}" get deployment router-default -o jsonpath='{.spec.replicas}' 2>/dev/null) || continue
+		if [[ -z "${target}" ]]; then
+			workers=$(router_guard_oc get nodes -l node-role.kubernetes.io/worker \
+				-o jsonpath='{.items[*].metadata.name}' 2>/dev/null) || continue
+			read -r -a worker_arr <<<"${workers}"
+			[[ ${#worker_arr[@]} -ge 2 ]] || continue
+			candidate="${worker_arr[1]}"
+
+			# Router pods that already Failed are not caused by the new labels
+			baseline=$(router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get pods -l "${ROUTER_GUARD_SELECTOR}" -o json 2>/dev/null |
+				jq -c '[.items[] | select(.status.phase == "Failed") | .metadata.name]' 2>/dev/null)
+			baseline="${baseline:-[]}"
+
+			relabel_attempts=$((relabel_attempts + 1))
+			noisy=false
+			if (( relabel_attempts == 1 || relabel_attempts % 10 == 0 )); then
+				noisy=true
+				log_info "[router-guard] Found workers: ${worker_arr[*]}. Relabeling ${candidate} (attempt ${relabel_attempts})..."
+			fi
+			if out=$(router_guard_set_zone "${candidate}" 2>&1); then
+				log_success "[router-guard] Relabeled ${candidate} zone labels to ${ROUTER_GUARD_ZONE}"
+				target="${candidate}"
+				relabel_attempts=0
+				reapply_count=0
+			elif [[ "${noisy}" == "true" ]]; then
+				log_warning "[router-guard] Failed to relabel ${candidate}: ${out}"
+			fi
+			continue
+		fi
+
+		# The relabeled worker may have been replaced, or something (for
+		# example the cloud provider) may have reset its label
+		if nodes=$(router_guard_oc get nodes -l node-role.kubernetes.io/worker -o json 2>/dev/null); then
+			current=$(jq -r --arg t "${target}" '
+				[.items[] | select(.metadata.name == $t)]
+				| if length == 0 then "<gone>"
+				  else (.[0].metadata.labels["topology.kubernetes.io/zone"] // "") end' <<<"${nodes}") || continue
+			if [[ "${current}" == "<gone>" ]]; then
+				log_warning "[router-guard] ${target} no longer exists; relabeling the new second worker"
+				target=""
+				placed=false
+				continue
+			fi
+			if [[ "${current}" != "${ROUTER_GUARD_ZONE}" ]]; then
+				reapply_count=$((reapply_count + 1))
+				noisy=false
+				if (( reapply_count == 1 || reapply_count % 10 == 0 )); then
+					noisy=true
+					log_warning "[router-guard] ${target} zone label is '${current}' (reset #${reapply_count}); reapplying ${ROUTER_GUARD_ZONE}"
+				fi
+				if ! out=$(router_guard_set_zone "${target}" 2>&1) && [[ "${noisy}" == "true" ]]; then
+					log_warning "[router-guard] Failed to reapply the label on ${target}: ${out}"
+				fi
+			fi
+		fi
+
+		if [[ "${placed}" == "true" ]]; then
+			continue
+		fi
+
+		pods=$(router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get pods -l "${ROUTER_GUARD_SELECTOR}" -o json 2>/dev/null) || continue
+		replicas=$(router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get deployment "${ROUTER_GUARD_DEPLOYMENT}" -o jsonpath='{.spec.replicas}' 2>/dev/null) || continue
 		[[ "${replicas}" =~ ^[0-9]+$ ]] || continue
 
-		running=$(jq -c '[.items[] | select(.status.phase == "Running") | .spec.nodeName] | unique' <<<"${pods}")
-		n_running=$(jq 'length' <<<"${running}")
-		failed=$(jq '[.items[] | select(.status.phase == "Failed")] | length' <<<"${pods}")
+		n_running=$(jq '[.items[] | select(.status.phase == "Running") | .spec.nodeName] | unique | length' <<<"${pods}")
+		failed=$(jq --argjson baseline "${baseline}" '
+			[.items[]
+			 | select(.status.phase == "Failed")
+			 | select(.metadata.name as $n | $baseline | index($n) | not)] | length' <<<"${pods}")
 
 		if [[ "${replicas}" -gt 0 && "${n_running}" -ge "${replicas}" ]]; then
-			log_success "[router-guard] ${n_running} router(s) running on separate workers; done"
-			return 0
-		fi
-
-		# Nothing to fix unless routers were rejected and one is already running
-		if [[ "${failed}" -eq 0 || "${n_running}" -eq 0 ]]; then
+			log_success "[router-guard] ${n_running} router(s) running on separate workers"
+			placed=true
 			continue
 		fi
 
-		# Ready, schedulable workers without a router
-		candidates=$(router_guard_oc get nodes -l node-role.kubernetes.io/worker -o json 2>/dev/null |
-			jq -r --argjson running "${running}" '
-				.items[]
-				| select(.spec.unschedulable != true)
-				| select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
-				| .metadata.name
-				| select(. as $n | $running | index($n) | not)') || continue
-		if [[ -z "${candidates}" ]]; then
-			continue
+		if [[ "${failed}" -gt 0 && "${diagnosed}" != "true" ]]; then
+			router_guard_diagnostics
+			diagnosed=true
 		fi
-
-		log_warning "[router-guard] ${failed} router pod(s) rejected; steering the next one to: $(tr '\n' ' ' <<<"${candidates}")"
-
-		for node in $(jq -r '.[]' <<<"${running}"); do
-			if router_guard_oc adm cordon "${node}" >/dev/null; then
-				ROUTER_GUARD_CORDONED+=("${node}")
-				log_info "[router-guard] Cordoned ${node}"
-			fi
-		done
-
-		router_guard_oc -n "${ns}" delete pods -l "${selector}" \
-			--field-selector=status.phase=Failed --wait=false >/dev/null
-
-		# Wait up to 2 minutes for a router to start on a different worker
-		for _ in $(seq 1 24); do
-			sleep 5 &
-			wait $!
-			pods=$(router_guard_oc -n "${ns}" get pods -l "${selector}" -o json 2>/dev/null) || continue
-			if jq -e --argjson before "${running}" '
-				[.items[]
-				 | select(.status.phase == "Running")
-				 | .spec.nodeName
-				 | select(. as $n | $before | index($n) | not)] | length > 0' <<<"${pods}" >/dev/null; then
-				break
-			fi
-		done
-
-		router_guard_uncordon_all
 	done
 }
 
@@ -1573,7 +1661,8 @@ function start_router_spread_guard() {
 
 ################################################################################
 # stop_router_spread_guard: Stop the background guard, if running
-# The guard uncordons any node it cordoned before exiting.
+# A trap in the guard only runs once its current oc call finishes, so the
+# guard's child processes are terminated too; it then exits right away.
 # Safe to call multiple times.
 ################################################################################
 function stop_router_spread_guard() {
@@ -1582,8 +1671,98 @@ function stop_router_spread_guard() {
 	fi
 
 	kill "${GUARD_PID}" 2>/dev/null || true
+	pkill -TERM -P "${GUARD_PID}" 2>/dev/null || true
 	wait "${GUARD_PID}" 2>/dev/null || true
 	GUARD_PID=""
+}
+
+################################################################################
+# verify_router_placement: Check the ingress routers after a successful install
+# Passes when every router replica is Running and Ready, they are on different
+# workers, and the ingress cluster operator is Available and not Degraded.
+# Re-checks a few times (ROUTER_VERIFY_ATTEMPTS, ROUTER_VERIFY_INTERVAL) so a
+# router that is still settling is not reported.  Failed router pods left over
+# from earlier rejections are only noted.  On a problem, logs it and records
+# the router diagnostics.  Works whether or not the router spread guard was
+# enabled; skipped when oc is not installed.
+# Returns: 0 when healthy or skipped, 1 when a problem was found
+################################################################################
+function verify_router_placement() {
+	if ! command_exists oc; then
+		log_warning "oc not found; skipping the ingress router verification"
+		return 0
+	fi
+	if [[ ! -f "${CLUSTER_DIR}/auth/kubeconfig" ]]; then
+		log_warning "${CLUSTER_DIR}/auth/kubeconfig not found; skipping the ingress router verification"
+		return 0
+	fi
+
+	log_info "Verifying the ingress routers..."
+
+	local attempt pods replicas placements n_ready failed operator problem
+	local -a problems
+
+	for (( attempt = 1; attempt <= ROUTER_VERIFY_ATTEMPTS; attempt++ )); do
+		problems=()
+		placements=""
+		n_ready=0
+		failed=0
+
+		if ! pods=$(router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get pods -l "${ROUTER_GUARD_SELECTOR}" -o json 2>/dev/null); then
+			problems+=("cannot list the router pods")
+		elif ! replicas=$(router_guard_oc -n "${ROUTER_GUARD_NAMESPACE}" get deployment "${ROUTER_GUARD_DEPLOYMENT}" -o jsonpath='{.spec.replicas}' 2>/dev/null) ||
+			[[ ! "${replicas}" =~ ^[0-9]+$ ]]; then
+			problems+=("cannot read the router replica count")
+		else
+			placements=$(jq -r '
+				.items[]
+				| select(.status.phase == "Running")
+				| select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+				| "\(.metadata.name) \(.spec.nodeName)"' <<<"${pods}")
+			n_ready=$(jq '
+				[.items[]
+				 | select(.status.phase == "Running")
+				 | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+				 | .spec.nodeName] | unique | length' <<<"${pods}")
+			failed=$(jq '[.items[] | select(.status.phase == "Failed")] | length' <<<"${pods}")
+			if [[ "${replicas}" -eq 0 || "${n_ready}" -lt "${replicas}" ]]; then
+				problems+=("${n_ready} of ${replicas} router(s) are Running and Ready on separate workers")
+			fi
+		fi
+
+		if operator=$(router_guard_oc get clusteroperator ingress -o json 2>/dev/null); then
+			while IFS= read -r problem; do
+				problems+=("ingress operator ${problem}")
+			done < <(jq -r '
+				.status.conditions[]?
+				| select((.type == "Available" and .status != "True") or (.type == "Degraded" and .status == "True"))
+				| "\(.type)=\(.status) \(.message // "")"' <<<"${operator}")
+		else
+			problems+=("cannot read the ingress cluster operator")
+		fi
+
+		if [[ ${#problems[@]} -eq 0 ]]; then
+			break
+		fi
+		if [[ "${attempt}" -lt "${ROUTER_VERIFY_ATTEMPTS}" ]]; then
+			sleep "${ROUTER_VERIFY_INTERVAL}"
+		fi
+	done
+
+	if [[ ${#problems[@]} -eq 0 ]]; then
+		log_success "Ingress routers are healthy: ${n_ready} of ${replicas} router(s) on separate workers"
+		sed 's/^/    /' <<<"${placements}"
+		if [[ "${failed}" -gt 0 ]]; then
+			log_info "Note: ${failed} earlier Failed router pod(s) remain; they do not affect the running routers"
+		fi
+		return 0
+	fi
+
+	for problem in "${problems[@]}"; do
+		log_warning "Ingress router problem: ${problem}"
+	done
+	router_guard_diagnostics
+	return 1
 }
 
 ################################################################################
@@ -1598,6 +1777,7 @@ function stop_router_spread_guard() {
 #   7. Configure SR-IOV networking (if enabled)
 #   8. Configure multipath on master and worker nodes (if enabled)
 #   9. Deploy cluster (30-45 minutes), with the router spread guard (if enabled)
+#  10. Verify the ingress routers are healthy and on different workers
 # Handles manifest and cluster creation failures explicitly
 # Creates: Multiple files in ${CLUSTER_DIR} including auth/kubeconfig
 ################################################################################
@@ -1665,6 +1845,10 @@ function run_openshift_install() {
 	stop_router_spread_guard
 
 	log_success "Cluster created successfully!"
+
+	# Report whether the ingress routers are healthy and on different workers
+	verify_router_placement ||
+		log_warning "The ingress router verification found problems; see above"
 }
 
 ################################################################################
