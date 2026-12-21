@@ -1,7 +1,7 @@
 github.com/IBM-Cloud/bluemix-go v0.0.0-20261118105617-97a3d058599c h1:0/83vR8q2kUDxDz8UkFY0a5FXxU8Dhyo/MyGSqq43gY=
 github.com/IBM-Cloud/bluemix-go v0.0.0-20261118105617-97a3d058599c/go.mod h1:zPan3iqKUh60r18AtPwyC5lb553ia7e+RRbGNt3+57I=
-github.com/IBM/go-sdk-core/v5 v5.25.4 h1:Xmlv8hvj6PdJQpPcACHoDOqPGWa3jf6UUWCFAMiE1F4=
-github.com/IBM/go-sdk-core/v5 v5.25.4/go.mod h1:83BKM+mYr4eUlkiCJWf36wjF7PSdOOAxeIjTfoSCnTg=
+github.com/IBM/go-sdk-core/v5 v5.25.5 h1:4D/TokEQnQfkB6uqocSnNsFQDVU/KfolWSKI1FnDLOQ=
+github.com/IBM/go-sdk-core/v5 v5.25.5/go.mod h1:83BKM+mYr4eUlkiCJWf36wjF7PSdOOAxeIjTfoSCnTg=
 github.com/IBM/networking-go-sdk v0.56.2 h1:H1CwS9Zgfdo9/BJdihTxR4jIJY2CE69sKT2d/LbMMPI=
 github.com/IBM/networking-go-sdk v0.56.2/go.mod h1:oEtqZl4f5U7DVC+1mREFK8X17z6NXKy4aG9UOb0g6/E=
 github.com/IBM/platform-services-go-sdk v0.103.6 h1:ogWdCTrPwzONcOys3xKdEpUE2g4eSrdNsQXk9lPAGJ4=
